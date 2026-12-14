@@ -1,0 +1,146 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # DD Photos 1.34.17 is a static photo album site generator.
+    # Albums are folders of photos; photogen resizes them to WebP,
+    # builds a static site, and Apache serves it. No database, no
+    # server-side code at runtime. The first start scaffolds a
+    # sample site (Vacation and Empty albums) into the app data
+    # folder; the sample password-protected album is NOT installed
+    # (its default password is public knowledge, so this package
+    # removes that album and its passwords file at init).
+    # To add your own photos, put folders under the app data folder,
+    # point at them from config/albums.yaml, and restart the app:
+    # every start re-runs photogen and rebuilds the site, so new
+    # photos appear after a restart. Videos need ffmpeg, which
+    # photogen downloads once on first use (see the API disclosure
+    # in the app description); photo-only sites download nothing.
+    # Packaged unmodified from the upstream author's official
+    # Docker Hub image dougdonohoe/ddphotos:v1.34.17,
+    # version-pinned for amd64 and arm64 (verified from the
+    # Docker Hub API), not latest and not a nightly snapshot.
+    # One container; all state lives in the single app data
+    # folder below, so no external database or service is needed.
+    # Licence: AGPL-3.0 (upstream LICENSE bundled verbatim as
+    # upstream-LICENSE.txt); DD Photos is a project of Doug
+    # Donohoe and contributors. This package is not affiliated
+    # with or endorsed by the upstream author.
+    # The upstream wrapper script (ddphotos) is NOT used here:
+    # it spawns docker commands, which cannot run inside the
+    # container. This package calls the same tools directly
+    # (photogen, npm run build, Apache) in one startup sequence.
+    # Container port is 8000: the image's Apache listens on
+    # port 80 by default, but a non-root process cannot bind
+    # port 80, so this package serves Apache on 8000 with its
+    # own config under the app data folder instead.
+    image: dougdonohoe/ddphotos:v1.34.17
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - DDPHOTOS_SITE_ID=my-photos
+      - DDPHOTOS_ALBUMS_DIR=/ddphotos/albums
+      - DDPHOTOS_FFMPEG_DIR=/ddphotos/ffmpeg
+      - HOME=/ddphotos
+      - NPM_CONFIG_CACHE=/ddphotos/.npm-cache
+      - APACHE_CONFDIR=/etc/apache2
+      - APACHE_RUN_DIR=/ddphotos/run
+      - APACHE_LOCK_DIR=/ddphotos/lock
+      - APACHE_LOG_DIR=/ddphotos/logs
+      - APACHE_PID_FILE=/ddphotos/run/apache2.pid
+      - APACHE_RUN_USER=www-data
+      - APACHE_RUN_GROUP=www-data
+    # Single mount, all inside the one app data folder: the
+    # config, sample photos, generated albums, built site,
+    # web-app copy used for the build, Apache run/log files
+    # and the optional ffmpeg download. Deleting the app data
+    # folder deletes the site, photos and settings together.
+    # Your photos are your own; keep a private backup of the
+    # folder and do not share it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/ddphotos
+    # Web UI: http://<NAS>:19109/ (8000 inside the container).
+    # No other port is published.
+    # Authentication, verified from the upstream source: the
+    # app has no login, no accounts and no default password;
+    # anyone who can reach the port can view the albums.
+    # Keep port 19109 on your trusted LAN only and never
+    # forward it to the internet: the connection is
+    # unencrypted HTTP. Optional per-album password protection
+    # is available upstream via config/passwords.yaml, which
+    # you can create yourself; this package ships no passwords
+    # file and no password-protected sample album.
+    ports:
+      - "19109:8000"
+    # Startup sequence (single container, runs as uid 1000):
+    # init the scaffold on first start (minus the password
+    # sample album), run photogen, build the static site from
+    # a writable copy of the web app, set up the Apache
+    # document root, then serve with Apache in the foreground.
+    # The web app is copied to the app data folder because the
+    # stock build writes into /app, which is root-owned inside
+    # the image and not writable by uid 1000; the copy is
+    # refreshed only when the image version changes.
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -eu
+        SITE_ID=my-photos
+        export DDPHOTOS_SITE_ID="$SITE_ID"
+        export DDPHOTOS_ALBUMS_DIR=/ddphotos/albums
+        export DDPHOTOS_FFMPEG_DIR=/ddphotos/ffmpeg
+        export HOME=/ddphotos
+        export NPM_CONFIG_CACHE=/ddphotos/.npm-cache
+        export APACHE_CONFDIR=/etc/apache2
+        export APACHE_RUN_DIR=/ddphotos/run
+        export APACHE_LOCK_DIR=/ddphotos/lock
+        export APACHE_LOG_DIR=/ddphotos/logs
+        export APACHE_PID_FILE=/ddphotos/run/apache2.pid
+        export APACHE_RUN_USER=www-data
+        export APACHE_RUN_GROUP=www-data
+        cd /ddphotos
+        mkdir -p /ddphotos/albums /ddphotos/build /ddphotos/export
+        if [ ! -f /ddphotos/config/albums.yaml ]; then
+          mkdir -p /ddphotos/config /ddphotos/sample-photos
+          cp -r /docker/init/config/. /ddphotos/config/
+          cp -r /docker/init/sample-photos/. /ddphotos/sample-photos/
+          rm -rf /ddphotos/sample-photos/secret /ddphotos/config/passwords.yaml
+          sed -i "s/__SITE_ID__/my-photos/g" /ddphotos/config/albums.yaml
+          sed -i "/^  passwords: passwords.yaml$/d" /ddphotos/config/albums.yaml
+          sed -i "/^  - slug: secret$/,/^$/d" /ddphotos/config/albums.yaml
+          if grep -q secret /ddphotos/config/albums.yaml; then echo "sample password album was not removed"; exit 1; fi
+        fi
+        /usr/local/bin/photogen -config-dir /ddphotos/config -site-id "$SITE_ID" -resize -index -clean -doit
+        if [ ! -f /ddphotos/.web-image-version ] || [ "$(cat /ddphotos/.web-image-version)" != "v1.34.17" ]; then
+          rm -rf /ddphotos/web
+          cp -r /app/web /ddphotos/web
+          printf "%s" "v1.34.17" > /ddphotos/.web-image-version
+        fi
+        cd /ddphotos/web
+        npm run build
+        cd /ddphotos
+        rm -rf /ddphotos/htdocs
+        mkdir -p /ddphotos/htdocs /ddphotos/run /ddphotos/lock /ddphotos/logs
+        BUILD_ROOT=/ddphotos/build ALBUMS_DIR=/ddphotos/albums/my-photos DDPHOTOS_SITE_ID=my-photos /docker/setup-htdocs.sh /ddphotos/htdocs
+        printf "%s\n" "ServerRoot \"/etc/apache2\"" "ServerName localhost" "PidFile /ddphotos/run/apache2.pid" "Mutex file:/ddphotos/run default" "Timeout 300" "KeepAlive On" "MaxKeepAliveRequests 100" "KeepAliveTimeout 5" "HostnameLookups Off" "ErrorLog /ddphotos/logs/error.log" "LogLevel warn" "Listen 8000" "IncludeOptional /etc/apache2/mods-enabled/*.load" "IncludeOptional /etc/apache2/mods-enabled/*.conf" "User www-data" "Group www-data" "LogFormat \"%h %l %u %t \\\"%r\\\" %>s %O \\\"%{Referer}i\\\" \\\"%{User-Agent}i\\\"\" combined" "LogFormat \"%v:%p %h %l %u %t \\\"%r\\\" %>s %O \\\"%{Referer}i\\\" \\\"%{User-Agent}i\\\"\" vhost_combined" "<Directory />" "    AllowOverride none" "    Require all denied" "</Directory>" "<VirtualHost *:8000>" "    DocumentRoot /ddphotos/htdocs" "    <Directory /ddphotos/htdocs>" "        Options +FollowSymLinks -Indexes" "        AllowOverride All" "        Require all granted" "    </Directory>" "    <Directory /ddphotos>" "        Options +FollowSymLinks -Indexes" "        AllowOverride All" "        Require all granted" "    </Directory>" "    ErrorLog /ddphotos/logs/error.log" "    CustomLog /ddphotos/logs/access.log combined" "</VirtualHost>" > /ddphotos/apache2.conf
+        exec apache2 -D FOREGROUND -f /ddphotos/apache2.conf
+    # Healthcheck: the image ships curl, so probe the served
+    # site root on loopback (verified live: HTTP 200 once the
+    # first-start build has finished). The probe bypasses any
+    # proxy environment variables so a NAS proxy cannot
+    # reroute loopback. First start takes a while (scaffold
+    # copy, photogen, web-app copy and site build), hence the
+    # long start period.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+x-app-meta:
+  web:
+    port: 19109
+    protocol: http
